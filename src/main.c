@@ -19,7 +19,14 @@ int main(int argc, char *argv[]) {
 
     printf("Size: %zu bytes\n",file.size);
 
-    int result = pe_print_info(&file);
+    PE32_Info info = {0};
+    
+    int result = pe_parse32(&file,&info);
+
+    if (result == EXIT_SUCCESS){
+        printf("Entry from parsed result: 0x%lx\n",
+            (unsigned long)info.optional_header.AddressOfEntryPoint);
+    }
 
     pe_free_file(&file);
 

@@ -1,7 +1,6 @@
 #include "PE_Reader.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <windows.h>
 #include <string.h>
 
 // 读取
@@ -65,8 +64,8 @@ void pe_free_file(PE_File *file){
     file->size = 0;
 }
 
-// PE验证
-int pe_print_info(const PE_File *file){
+// PE解析、输出
+int pe_parse32(const PE_File *file,PE32_Info *info){
     if (file == NULL || 
         file->data == NULL){
         fprintf(stderr,"Invalid file buffer\n");
@@ -208,6 +207,18 @@ int pe_print_info(const PE_File *file){
             }
         }
     }
+
+    // 将解析结果存储到输出结构体中
+    PE32_Info parsed = {0};
+
+    parsed.file_header_offset = file_header_offset;
+    parsed.optional_header_offset = optional_header_offset;
+    parsed.section_table_offset = section_table_offset;
+
+    parsed.file_header = file_header;
+    parsed.optional_header = optional_header;
+
+    *info = parsed;
 
     return EXIT_SUCCESS;
 }
