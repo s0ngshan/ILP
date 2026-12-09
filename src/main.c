@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "PE_Reader.h"
+#include "Packer.h"
 
 int main(int argc, char *argv[]) {
     if (argc != 2) {
@@ -26,6 +27,14 @@ int main(int argc, char *argv[]) {
     if (result == EXIT_SUCCESS){
         printf("Entry from parsed result: 0x%lx\n",
             (unsigned long)info.optional_header.AddressOfEntryPoint);
+        
+        size_t new_header_offset = 0;
+
+        result = packer_check_header_space(&file,&info,&new_header_offset);
+
+        if (result == EXIT_SUCCESS){
+            printf("New section header offset: 0x%zX\n",new_header_offset);
+        }
     }
 
     pe_free_file(&file);
