@@ -3,10 +3,25 @@
 
 #include "PE_Reader.h"
 
+typedef struct {
+    uint32_t raw_offset;
+    uint32_t raw_size;
+    uint32_t rva;
+    uint32_t image_size;
+    size_t output_size;
+} Packer_Layout;
+
 int packer_check_header_space(
     const PE_File *file,
     const PE32_Info *info,
     size_t *new_header_offset
+);
+
+int packer_plan_section(
+    const PE_File *file,
+    const PE32_Info *info,
+    size_t payload_size,
+    Packer_Layout *layout
 );
 
 #endif
