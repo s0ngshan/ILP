@@ -2,6 +2,7 @@
 #define ILP_PACKER_H
 
 #include "PE_Reader.h"
+#include <stdint.h>
 
 typedef struct {
     uint32_t raw_offset;
@@ -22,6 +23,14 @@ int packer_plan_section(
     const PE32_Info *info,
     size_t payload_size,
     Packer_Layout *layout
+);
+
+int packer_add_section(
+    const PE_File *file,
+    const PE32_Info *info,
+    const unsigned char *payload,
+    size_t payload_size,
+    PE_File *output
 );
 
 #endif

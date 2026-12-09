@@ -2,7 +2,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdint.h>
 
 // 对齐
 static int align_up_u32(
@@ -196,4 +195,14 @@ int packer_plan_section(
 
     *layout = result;
     return EXIT_SUCCESS;
+}
+
+int packer_add_section(
+    const PE_File *file,
+    const PE32_Info *info,
+    const unsigned char *payload,
+    size_t payload_size,
+    PE_File *output
+){
+    
 }
