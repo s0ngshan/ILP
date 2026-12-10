@@ -140,11 +140,6 @@ int packer_plan_section(
     }
 
     // 计算布局
-    if (payload_size == 0){
-        fprintf(stderr,"Payload must be empty\n");
-        return EXIT_FAILURE;
-    }
-
     uint32_t raw_offset;
     uint32_t raw_size;
     uint32_t new_rva;
@@ -173,7 +168,7 @@ int packer_plan_section(
     uint64_t new_section_end = (uint64_t)new_rva + section_span;
 
     if (!align_up_u32(new_section_end,section_alignment,&new_image_size)){
-        fprintf(stderr,"SizeOfImage exceeds PE23 limits\n");
+        fprintf(stderr,"SizeOfImage exceeds PE32 limits\n");
         return EXIT_FAILURE;
     }
 
@@ -197,6 +192,7 @@ int packer_plan_section(
     return EXIT_SUCCESS;
 }
 
+// 添加新节
 int packer_add_section(
     const PE_File *file,
     const PE32_Info *info,
@@ -204,5 +200,78 @@ int packer_add_section(
     size_t payload_size,
     PE_File *output
 ){
+    if (file == NULL || info == NULL || payload == NULL ||
+        output == NULL || payload_size == 0 || file == output){
+        fprintf(stderr,"Invalid arguments\n");
+        return EXIT_FAILURE;
+    }
     
+    if (file->data == NULL ||output->data != NULL || output->size != 0) {
+        fprintf(stderr, "Invalid input or nonempty output\n");
+        return EXIT_FAILURE;
+    }
+
+    size_t new_header_offset = 0;
+    Packer_Layout layout = {0};
+
+    if (packer_check_header_space(file,info,&new_header_offset) != EXIT_SUCCESS){
+        return EXIT_FAILURE;
+    }
+
+    if (packer_plan_section(file,info,payload_size,&layout) != EXIT_SUCCESS){
+        return EXIT_FAILURE;
+    }
+
+    // 按照layout大小分配缓冲区
+    unsigned char *buffer = calloc(1,layout.output_size);
+
+    if (buffer == NULL){
+        fprintf(stderr,"Failed to allocate output buffer\n");
+        return EXIT_FAILURE;
+    }
+
+    memcpy(buffer,file->data,file->size);
+
+    memcpy(buffer + layout.raw_offset,payload,payload_size);
+
+    // 构造并写入新节头
+    IMAGE_SECTION_HEADER section = {0};
+
+    memcpy(section.Name,".ILP",4);
+
+    section.Misc.VirtualSize = (DWORD)payload_size;
+    section.VirtualAddress = layout.rva;
+    section.SizeOfRawData = layout.raw_size;
+    section.PointerToRawData = layout.raw_offset;
+    // 标记新节头
+    section.Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+
+    memcpy(buffer + new_header_offset,&section,sizeof(section));
+
+    IMAGE_FILE_HEADER file_header = info->file_header;
+    IMAGE_OPTIONAL_HEADER32 optional_header = info->optional_header;
+
+    uint64_t initialized_size = (uint64_t)optional_header.SizeOfInitializedData + layout.raw_size;
+
+    if (initialized_size > UINT32_MAX){
+        fprintf(stderr,"SizeOfInitializedData exceeds PE32 limits\n");
+        free(buffer);
+        return EXIT_FAILURE;
+    }
+
+    ++file_header.NumberOfSections;
+
+    optional_header.SizeOfImage = layout.image_size;
+    optional_header.SizeOfInitializedData = (DWORD)initialized_size;
+
+    optional_header.CheckSum = 0;
+
+    memcpy(buffer + info->file_header_offset,&file_header,sizeof(file_header));
+
+    memcpy(buffer + info->optional_header_offset,&optional_header,sizeof(optional_header));
+
+    output->data = buffer;
+    output->size = layout.output_size;
+
+    return EXIT_SUCCESS;
 }
