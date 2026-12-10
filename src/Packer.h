@@ -33,4 +33,11 @@ int packer_add_section(
     PE_File *output
 );
 
+int packer_add_stub(
+    const PE_File *file,
+    const PE32_Info *info,
+    const PE_File *stub,
+    PE_File *output
+);
+
 #endif

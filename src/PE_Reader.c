@@ -222,3 +222,47 @@ int pe_parse32(const PE_File *file,PE32_Info *info){
 
     return EXIT_SUCCESS;
 }
+
+int pe_write_file(const char *path,const PE_File *file){
+    if (path == NULL || file == NULL || file->data == NULL ||
+        file->size == 0 || file->size > MAXDWORD){
+        fprintf(stderr,"Invalid output arguments or file too large\n");
+        return EXIT_FAILURE;
+    }
+
+    // 把内存数据写出并反汇一个文件句柄
+    HANDLE handle = CreateFileA(
+        path,
+        GENERIC_WRITE,
+        0,
+        NULL,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+
+    if (handle == INVALID_HANDLE_VALUE){
+        fprintf(stderr,"Failed to create output: %s (error %lu)\n",
+                path,(unsigned long)GetLastError());
+        return EXIT_FAILURE;
+    }
+
+    DWORD written = 0;
+    
+    BOOL write_ok = WriteFile(
+        handle,
+        file->data,
+        (DWORD)file->size,
+        &written,
+        NULL
+    );
+
+    BOOL close_ok = CloseHandle(handle);
+
+    if (!write_ok || (size_t)written != file->size || !close_ok){
+        fprintf(stderr,"Failed to save complete output: %s\n",path);
+        return EXIT_FAILURE;
+    }
+
+    return EXIT_SUCCESS;
+}

@@ -5,12 +5,13 @@
 #include "Packer.h"
 
 int main(int argc, char *argv[]) {
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s <input.exe>\n",argv[0]);
+    if (argc != 3) {
+        fprintf(stderr, "Usage: %s <input.exe> <output.exe>\n",argv[0]);
         return EXIT_FAILURE;
     }
 
     const char *input_path = argv[1];
+    const char *output_path = argv[2];
 
     printf("Input: %s\n",input_path);
 
@@ -24,43 +25,52 @@ int main(int argc, char *argv[]) {
     PE32_Info info = {0};
     PE32_Info output_info = {0};
     PE_File output = {0};
+    PE_File stub = {0};
 
-    const unsigned char payload[] = {0x11, 0x22, 0x33, 0x44};
-
+        /* 解析原文件 */
     int result = pe_parse32(&file, &info);
 
     if (result != EXIT_SUCCESS) {
         goto cleanup;
     }
 
-    /* 函数内部已经包含节头空间检查和布局计算 */
-    result = packer_add_section(
-        &file, &info,
-        payload, sizeof(payload),
-        &output
-    );
+    /* 读取 NASM 生成的机器码模板 */
+    result = pe_read_file(".\\src\\stub.bin", &stub);
 
     if (result != EXIT_SUCCESS) {
         goto cleanup;
     }
 
-    /* 重新解析输出，检查新增的 PE 结构 */
+    /* 当前阶段使用固定的 5 字节跳转模板 */
+    if (stub.size != 5 || stub.data[0] != 0xE9) {
+        fprintf(stderr, "Invalid jump Stub template\n");
+        result = EXIT_FAILURE;
+        goto cleanup;
+    }
+
+    /* 添加模板，修补跳转，并更新入口和节属性 */
+    result = packer_add_stub(&file, &info, &stub, &output);
+
+    if (result != EXIT_SUCCESS) {
+        goto cleanup;
+    }
+
+    /* 重新解析输出 */
     result = pe_parse32(&output, &output_info);
 
     if (result != EXIT_SUCCESS) {
         goto cleanup;
     }
 
+    /* 节数量仍然应增加一个 */
     if (output_info.file_header.NumberOfSections !=
-            info.file_header.NumberOfSections + 1 ||
-        output_info.optional_header.AddressOfEntryPoint !=
-            info.optional_header.AddressOfEntryPoint) {
-        fprintf(stderr, "Unexpected section count or entry point\n");
+            info.file_header.NumberOfSections + 1) {
+        fprintf(stderr, "Unexpected section count\n");
         result = EXIT_FAILURE;
         goto cleanup;
     }
 
-    /* 新增的是最后一个节头 */
+    /* 新增节是节表最后一个条目 */
     IMAGE_SECTION_HEADER section;
 
     size_t position =
@@ -69,28 +79,41 @@ int main(int argc, char *argv[]) {
 
     memcpy(&section, output.data + position, sizeof(section));
 
-    /* 先检查范围，再比较新节内容 */
+    /* 确认新节至少包含完整的 Stub */
     size_t raw_offset = section.PointerToRawData;
 
-    if (section.SizeOfRawData < sizeof(payload) ||
+    if (section.SizeOfRawData < stub.size ||
         raw_offset > output.size ||
-        sizeof(payload) > output.size - raw_offset) {
-        fprintf(stderr, "Invalid payload range\n");
+        stub.size > output.size - raw_offset) {
+        fprintf(stderr, "Invalid Stub range\n");
         result = EXIT_FAILURE;
         goto cleanup;
     }
 
+    /* 新入口应指向新节，且新节必须可执行 */
     if (memcmp(section.Name, ".ILP\0\0\0\0", 8) != 0 ||
-        memcmp(output.data + raw_offset, payload, sizeof(payload)) != 0) {
-        fprintf(stderr, "Section name or payload mismatch\n");
+        output_info.optional_header.AddressOfEntryPoint !=
+            section.VirtualAddress ||
+        (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 ||
+        output.data[raw_offset] != 0xE9) {
+        fprintf(stderr, "Invalid Stub section or entry point\n");
         result = EXIT_FAILURE;
         goto cleanup;
     }
 
-    printf("Section added and verified in memory\n");
+    printf("Stub added and basic checks passed\n");
     printf("Output size: %zu bytes\n", output.size);
 
+    result = pe_write_file(output_path, &output);
+
+    if (result != EXIT_SUCCESS) {
+        goto cleanup;
+    }
+
+    printf("Saved: %s\n", output_path);
+
     cleanup:
+    pe_free_file(&stub);
     pe_free_file(&output);
     pe_free_file(&file);
 

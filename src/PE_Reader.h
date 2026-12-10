@@ -20,8 +20,9 @@ typedef struct {
 
 int pe_read_file(const char *path, PE_File *file);            // 文件读入内存，记录数据指针及文件大小
 void pe_free_file(PE_File *file);                             // 释放内存
-// int pe_print_info(const PE_File *file);                    // 验证PE，打印基本信息
+// int pe_print_info(const PE_File *file);                       // 验证PE，打印基本信息
 int pe_parse32(const PE_File *file,PE32_Info *info);          // 解析并输出
+int pe_write_file(const char *path,const PE_File *file);      // 写入文件
 
 #endif
 

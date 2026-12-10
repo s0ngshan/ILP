@@ -275,3 +275,12 @@ int packer_add_section(
 
     return EXIT_SUCCESS;
 }
+
+int packer_add_stub(
+    const PE_File *file,
+    const PE32_Info *info,
+    const PE_File *stub,
+    PE_File *output
+){
+    
+}
