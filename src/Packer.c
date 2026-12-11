@@ -349,3 +349,23 @@ int packer_add_stub(
     *output = candidate;
     return EXIT_SUCCESS;
 }
+
+int packer_prepare_section(
+    const PE_File *file,
+    const PE32_Info *info,
+    Packer_Compressed_Set *output
+){
+
+}
+
+void packer_free_section(Packer_Compressed_Set *set){
+    if (set == NULL){
+        return;
+    }
+
+    for (size_t i = 0;i < set->count;++i){
+        pe_free_file(&set->items[i].compressed);
+    }
+
+    memset(set,0,sizeof(*set));
+}

@@ -2,7 +2,10 @@
 #define ILP_PACKER_H
 
 #include "PE_Reader.h"
+#include "PackerFormat.h"
 #include <stdint.h>
+
+#define PACKER_MAX_SECTIONS 96u
 
 typedef struct {
     uint32_t raw_offset;
@@ -11,6 +14,16 @@ typedef struct {
     uint32_t image_size;
     size_t output_size;
 } Packer_Layout;
+
+typedef struct {
+    ILP_Section_Record record;
+    PE_File compressed;
+} Packer_Compressed_Section;
+
+typedef struct {
+    Packer_Compressed_Section items[PACKER_MAX_SECTIONS];
+    size_t count;
+} Packer_Compressed_Set;
 
 int packer_check_header_space(
     const PE_File *file,
@@ -40,5 +53,13 @@ int packer_add_stub(
     const PE_File *stub,
     PE_File *output
 );
+
+int packer_prepare_section(
+    const PE_File *file,
+    const PE32_Info *info,
+    Packer_Compressed_Set *output
+);
+
+void packer_free_section(Packer_Compressed_Set *set);
 
 #endif
