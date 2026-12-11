@@ -33,6 +33,7 @@ int packer_add_section(
     PE_File *output
 );
 
+// 添加stub到文件
 int packer_add_stub(
     const PE_File *file,
     const PE32_Info *info,

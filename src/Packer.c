@@ -282,5 +282,70 @@ int packer_add_stub(
     const PE_File *stub,
     PE_File *output
 ){
-    
+    if (file == NULL || info == NULL || stub == NULL ||
+        output == NULL || file == output || stub == output){
+        fprintf(stderr,"Invalid arguments\n");
+        return EXIT_FAILURE;
+    }
+
+    if (file->data == NULL || stub->data == NULL ||
+        output->data != NULL || output->size != 0){
+        fprintf(stderr,"Invalid input or nonempty output\n");
+        return EXIT_FAILURE;
+    }
+
+    const unsigned char expected[] = {0xE9,0x00,0x00,0x00,0x00};
+
+    if (stub->size != sizeof(expected) || memcmp(stub->data,expected,sizeof(expected)) != 0){
+        fprintf(stderr,"Invalid jump Stub template\n");
+        return EXIT_FAILURE;
+    }
+
+    PE_File candidate = {0};
+
+    if (packer_add_section(file,info,stub->data,stub->size,&candidate) != EXIT_SUCCESS){
+        return EXIT_FAILURE;
+    }
+
+    size_t header_offset = info->section_table_offset +
+                            (size_t)info->file_header.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
+
+    IMAGE_SECTION_HEADER section = {0};
+    memcpy(&section,candidate.data + header_offset,sizeof(section));
+
+    // 构造相对偏移
+    uint32_t displacement = info->optional_header.AddressOfEntryPoint - (section.VirtualAddress + 5u);
+
+    unsigned char *code = candidate.data + section.PointerToRawData;
+
+    code[1] = (unsigned char)displacement;
+    code[2] = (unsigned char)(displacement >> 8);
+    code[3] = (unsigned char)(displacement >> 16);
+    code[4] = (unsigned char)(displacement >> 24);
+
+    // 修改新节权限
+    section.Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+
+    IMAGE_OPTIONAL_HEADER32 optional_header = {0};
+    memcpy(&optional_header,candidate.data + info->optional_header_offset,sizeof(optional_header));
+
+    uint64_t code_size = (uint64_t)info->optional_header.SizeOfCode + section.SizeOfRawData;
+
+    if (code_size > UINT32_MAX){
+        fprintf(stderr,"SizeOfCode exceeds PE32 limits\n");
+        pe_free_file(&candidate);
+        return EXIT_FAILURE;
+    }
+
+    optional_header.SizeOfInitializedData = info->optional_header.SizeOfInitializedData;
+
+    optional_header.SizeOfCode = (DWORD)code_size;
+    optional_header.AddressOfEntryPoint = section.VirtualAddress;
+
+    memcpy(candidate.data + header_offset,&section,sizeof(section));
+
+    memcpy(candidate.data + info->optional_header_offset,&optional_header,sizeof(optional_header));
+
+    *output = candidate;
+    return EXIT_SUCCESS;
 }
