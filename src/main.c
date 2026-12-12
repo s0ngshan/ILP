@@ -50,19 +50,19 @@ int main(int argc, char *argv[]) {
         goto cleanup;
     }
 
-    /* 添加模板，修补跳转，并更新入口和节属性 */
-    result = packer_add_stub(&file, &info, &stub, &output);
+    // /* 添加模板，修补跳转，并更新入口和节属性 */
+    // result = packer_add_stub(&file, &info, &stub, &output);
 
-    if (result != EXIT_SUCCESS) {
-        goto cleanup;
-    }
+    // if (result != EXIT_SUCCESS) {
+    //     goto cleanup;
+    // }
 
-    /* 重新解析输出 */
-    result = pe_parse32(&output, &output_info);
+    // /* 重新解析输出 */
+    // result = pe_parse32(&output, &output_info);
 
-    if (result != EXIT_SUCCESS) {
-        goto cleanup;
-    }
+    // if (result != EXIT_SUCCESS) {
+    //     goto cleanup;
+    // }
 
     result = packer_prepare_section(&file,&info,&compressed);
 
@@ -72,13 +72,56 @@ int main(int argc, char *argv[]) {
 
     printf("Prepared %zu compressed sections\n", compressed.count);
 
-    result = packer_build_payload(&output_info, &stub, &compressed, &payload);
+    result = packer_build_payload(&info, &stub, &compressed, &payload);
 
     if (result != EXIT_SUCCESS) {
         goto cleanup;
     }
 
     printf("Payload built: %zu bytes\n", payload.size);
+
+    Packer_Layout layout = {0};
+
+    result = packer_plan_section(&file,&info,payload.size,&layout);
+
+    if (result != EXIT_SUCCESS) {
+        goto cleanup;
+    }
+
+    uint64_t meta_offset64 = ((uint64_t)stub.size + 3u) & ~UINT64_C(3);  // 向上对齐到4的倍数
+
+    if (meta_offset64 > payload.size){
+        fprintf(stderr,"Stub size exceeds payload size\n");
+        result = EXIT_FAILURE;
+        goto cleanup;
+    }
+
+    size_t meta_offset = (size_t)meta_offset64;
+
+    if (sizeof(ILP_Pack_Header) > payload.size - meta_offset){
+        fprintf(stderr,"Payload too small for header\n");
+        result = EXIT_FAILURE;
+        goto cleanup;
+    }
+
+    ILP_Pack_Header header;
+    memcpy(&header,payload.data + meta_offset,sizeof(header));
+
+    header.stub_rva = layout.rva;
+
+    memcpy(payload.data + meta_offset,&header,sizeof(header));
+
+    result = packer_add_section(&file,&info,payload.data,payload.size,&output);
+
+    if (result != EXIT_SUCCESS) {
+        goto cleanup;
+    }
+
+    result = pe_parse32(&output, &output_info);
+
+    if (result != EXIT_SUCCESS) {
+        goto cleanup;
+    }
 
     /* 节数量仍然应增加一个 */
     if (output_info.file_header.NumberOfSections !=
@@ -100,9 +143,9 @@ int main(int argc, char *argv[]) {
     /* 确认新节至少包含完整的 Stub */
     size_t raw_offset = section.PointerToRawData;
 
-    if (section.SizeOfRawData < stub.size ||
+    if (section.SizeOfRawData < payload.size ||
         raw_offset > output.size ||
-        stub.size > output.size - raw_offset) {
+        payload.size > output.size - raw_offset) {
         fprintf(stderr, "Invalid Stub range\n");
         result = EXIT_FAILURE;
         goto cleanup;
@@ -110,16 +153,16 @@ int main(int argc, char *argv[]) {
 
     /* 新入口应指向新节，且新节必须可执行 */
     if (memcmp(section.Name, ".ILP\0\0\0\0", 8) != 0 ||
+        section.VirtualAddress != layout.rva ||
+        section.Misc.VirtualSize != (DWORD)payload.size ||
         output_info.optional_header.AddressOfEntryPoint !=
-            section.VirtualAddress ||
-        (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 ||
-        output.data[raw_offset] != 0xE9) {
-        fprintf(stderr, "Invalid Stub section or entry point\n");
+            info.optional_header.AddressOfEntryPoint) {
+        fprintf(stderr, "Invalid payload section or entry point\n");
         result = EXIT_FAILURE;
         goto cleanup;
     }
 
-    printf("Stub added and basic checks passed\n");
+    printf("Payload section added and basic checks passed\n");
     printf("Output size: %zu bytes\n", output.size);
 
     result = pe_write_file(output_path, &output);
