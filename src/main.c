@@ -43,9 +43,11 @@ int main(int argc, char *argv[]) {
         goto cleanup;
     }
 
-    /* 当前阶段使用固定的 5 字节跳转模板 */
-    if (stub.size != 5 || stub.data[0] != 0xE9) {
-        fprintf(stderr, "Invalid jump Stub template\n");
+    /* 当前 NASM Stub 的结尾约定为四字节对齐 */
+    if (stub.data == NULL ||
+        stub.size == 0 ||
+        (stub.size & 3u) != 0) {
+        fprintf(stderr, "Invalid Stub size or alignment\n");
         result = EXIT_FAILURE;
         goto cleanup;
     }
