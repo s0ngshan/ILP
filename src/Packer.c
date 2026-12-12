@@ -1,4 +1,5 @@
 #include "Packer.h"
+#include "Compress.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -355,7 +356,125 @@ int packer_prepare_section(
     const PE32_Info *info,
     Packer_Compressed_Set *output
 ){
+    if (file == NULL || info == NULL || output == NULL ||
+        file->data == NULL || output->count != 0){
+        fprintf(stderr,"Invalid arguments\n");
+        return EXIT_FAILURE;
+    }
 
+    Packer_Compressed_Set prepared = {0};
+    IMAGE_DATA_DIRECTORY resource = {0};
+
+    if (info->optional_header.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_RESOURCE){
+        resource = info->optional_header.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE];
+    }
+
+    if ((resource.VirtualAddress == 0) != (resource.Size == 0)){
+        fprintf(stderr,"Invalid resource directory\n");
+        return EXIT_FAILURE;
+    }
+
+    for (size_t i = 0;i < info->file_header.NumberOfSections;++i){
+        IMAGE_SECTION_HEADER section;
+
+        size_t offset = info->section_table_offset + i * sizeof(section);
+
+        memcpy(&section,file->data + offset,sizeof(section));
+
+        if (section.SizeOfRawData == 0){
+            continue;
+        }
+
+        uint64_t span = section.Misc.VirtualSize;
+
+        if (span < section.SizeOfRawData){
+            span = section.SizeOfRawData;
+        }
+
+        uint64_t section_begin = section.VirtualAddress;
+        uint64_t section_end = section_begin + span;
+
+        uint64_t resource_begin = resource.VirtualAddress;
+        uint64_t resource_end = resource_begin + resource.Size;
+
+        if (resource.VirtualAddress != 0 &&
+            resource_begin >= section_begin && resource_begin < section_end){
+            if (resource_end > section_end){
+                fprintf(stderr,"Resource directory crosses section boundary\n");
+                goto fail;
+            }
+
+            continue;
+        }
+
+        size_t raw_offset = section.PointerToRawData;
+        size_t raw_size = section.SizeOfRawData;
+
+        if (raw_offset > file->size || raw_size > file->size - raw_offset){
+            fprintf(stderr,"Invalid section raw data range\n");
+            goto fail;
+        }
+
+        // 确认记录数组还有空间
+        if (prepared.count >= PACKER_MAX_SECTIONS){
+            fprintf(stderr,"Too many compressed sections\n");
+            goto fail;
+        }
+
+        // 计算压缩缓冲区容量，避免乘法溢出
+        if (raw_size > SIZE_MAX / 2){
+            fprintf(stderr,"Compressed buffer size overflow\n");
+            goto fail;
+        }
+
+        size_t capacity = raw_size * 2;
+
+        // 取得当前条目并分配缓冲区
+        Packer_Compressed_Section *item = &prepared.items[prepared.count];
+
+        item->compressed.data = malloc(capacity);
+
+        if (item->compressed.data == NULL){
+            fprintf(stderr,"Failed to allocate compression buffer\n");
+            goto fail;
+        }
+
+        ++prepared.count;
+
+        // 压缩原节数据
+        size_t compressed_size = 0;
+
+        if (rle_compress(
+                file->data + raw_offset,
+                raw_size,
+                item->compressed.data,
+                capacity,
+                &compressed_size) != EXIT_SUCCESS){
+            fprintf(stderr,"Failed to compress section\n");
+            goto fail;
+        }
+
+        if (compressed_size > UINT32_MAX){
+            fprintf(stderr,"Compressed section size exceeds PE32 limits\n");
+            goto fail;
+        }
+
+        // 保存实际长度和恢复记录
+        item->compressed.size = compressed_size;
+
+        item->record.source_offset = 0;
+        item->record.compressed_size = (uint32_t)compressed_size;
+        item->record.destination_rva = section.VirtualAddress;
+        item->record.original_size = section.SizeOfRawData;
+        item->record.characteristics = section.Characteristics;
+    }
+
+    *output = prepared;
+    return EXIT_SUCCESS;
+
+fail:
+    packer_free_section(&prepared);
+    return EXIT_FAILURE;
 }
 
 void packer_free_section(Packer_Compressed_Set *set){
@@ -368,4 +487,116 @@ void packer_free_section(Packer_Compressed_Set *set){
     }
 
     memset(set,0,sizeof(*set));
+}
+
+int packer_build_payload(
+    const PE32_Info *info,
+    const PE_File *stub,
+    const Packer_Compressed_Set *sections,
+    PE_File *output
+){
+    if (info == NULL || stub == NULL || sections == NULL ||
+        output == NULL || stub == output){
+        fprintf(stderr,"Invalid arguments\n");
+        return EXIT_FAILURE;
+    }
+
+    if (stub->data == NULL || stub->size == 0 || output->data != NULL ||
+        output->size != 0 || sections->count > PACKER_MAX_SECTIONS){
+        fprintf(stderr,"Invalid payload input or nonempty output\n");
+        return EXIT_FAILURE;
+    }
+
+    uint32_t meta_offset = 0;
+
+    if (!align_up_u32((uint64_t)stub->size,4u,&meta_offset)){
+        fprintf(stderr,"Stub size exceeds format limits\n");
+        return EXIT_FAILURE;
+    }
+
+    uint64_t records_offset = (uint64_t)meta_offset + sizeof(ILP_Pack_Header);
+
+    uint64_t data_offset = records_offset + (uint64_t)sections->count * sizeof(ILP_Section_Record);
+
+    if (data_offset > UINT32_MAX || data_offset > SIZE_MAX){
+        fprintf(stderr,"Payload size exceeds format limits\n");
+        return EXIT_FAILURE;
+    }
+
+    uint64_t total_size = data_offset;
+
+    for (size_t i = 0;i < sections->count;++i){
+        const Packer_Compressed_Section *item = &sections->items[i];
+
+        if (item->compressed.data == NULL || item->compressed.size == 0 ||
+            item->compressed.size != item->record.compressed_size || item->record.original_size == 0){
+            fprintf(stderr,"Invalid compressed section %zu\n",i);
+            return EXIT_FAILURE;
+        }
+
+        if ((uint64_t)item->compressed.size > (uint64_t)UINT32_MAX - total_size){
+            fprintf(stderr,"Payload size exceeds format limits\n");
+            return EXIT_FAILURE;
+        }
+
+        total_size += (uint64_t)item->compressed.size;
+    }
+
+    if (total_size > SIZE_MAX){
+        fprintf(stderr,"Payload size exceeds format limits\n");
+        return EXIT_FAILURE;
+    }
+
+    size_t payload_size = (size_t)total_size;
+
+    unsigned char *buffer = calloc(1,payload_size);
+
+    if (buffer == NULL){
+        fprintf(stderr,"Failed to allocate payload buffer\n");
+        return EXIT_FAILURE;
+    }
+
+    ILP_Pack_Header header = {0};
+
+    header.magic = ILP_PACK_MAGIC;
+    header.version = ILP_PACK_VERSION;
+    header.header_size = (uint32_t)sizeof(header);
+    header.original_entry_rva = info->optional_header.AddressOfEntryPoint;
+    header.section_count = (uint32_t)sections->count;
+    header.records_offset = (uint32_t)records_offset;
+    header.payload_size = (uint32_t)payload_size;
+    header.original_image_size = info->optional_header.SizeOfImage;
+
+    if (info->optional_header.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT){
+        IMAGE_DATA_DIRECTORY imports = info->optional_header.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+
+        header.original_import_rva = imports.VirtualAddress;
+        header.original_import_size = imports.Size;
+    }
+
+    memcpy(buffer,stub->data,stub->size);
+
+    size_t cursor = (size_t)data_offset;
+
+    for (size_t i = 0;i < sections->count;++i){
+        const Packer_Compressed_Section *item = &sections->items[i];
+
+        // 复制记录
+        ILP_Section_Record record = item->record;
+        record.source_offset = (uint32_t)cursor;
+
+        size_t record_offset = (size_t)records_offset + i * sizeof(record);
+
+        memcpy(buffer + record_offset,&record,sizeof(record));
+        memcpy(buffer + cursor,item->compressed.data,item->compressed.size);
+
+        cursor += item->compressed.size;
+    }
+    
+    memcpy(buffer + meta_offset,&header,sizeof(header));
+
+    output->data = buffer;
+    output->size = payload_size;
+
+    return EXIT_SUCCESS;
 }

@@ -62,4 +62,11 @@ int packer_prepare_section(
 
 void packer_free_section(Packer_Compressed_Set *set);
 
+int packer_build_payload(
+    const PE32_Info *info,
+    const PE_File *stub,
+    const Packer_Compressed_Set *sections,
+    PE_File *output
+);
+
 #endif

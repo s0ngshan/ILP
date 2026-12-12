@@ -26,8 +26,10 @@ int main(int argc, char *argv[]) {
     PE32_Info output_info = {0};
     PE_File output = {0};
     PE_File stub = {0};
+    Packer_Compressed_Set compressed = {0};
+    PE_File payload = {0};
 
-        /* 解析原文件 */
+    /* 解析原文件 */
     int result = pe_parse32(&file, &info);
 
     if (result != EXIT_SUCCESS) {
@@ -61,6 +63,22 @@ int main(int argc, char *argv[]) {
     if (result != EXIT_SUCCESS) {
         goto cleanup;
     }
+
+    result = packer_prepare_section(&file,&info,&compressed);
+
+    if (result != EXIT_SUCCESS) {
+        goto cleanup;
+    }
+
+    printf("Prepared %zu compressed sections\n", compressed.count);
+
+    result = packer_build_payload(&output_info, &stub, &compressed, &payload);
+
+    if (result != EXIT_SUCCESS) {
+        goto cleanup;
+    }
+
+    printf("Payload built: %zu bytes\n", payload.size);
 
     /* 节数量仍然应增加一个 */
     if (output_info.file_header.NumberOfSections !=
@@ -112,10 +130,12 @@ int main(int argc, char *argv[]) {
 
     printf("Saved: %s\n", output_path);
 
-    cleanup:
+cleanup:
     pe_free_file(&stub);
     pe_free_file(&output);
     pe_free_file(&file);
+    packer_free_section(&compressed);
+    pe_free_file(&payload);
 
     return result;
 }
