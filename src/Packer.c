@@ -4,6 +4,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+// 需要导入的api
+static const char *const bootstrap_api_names[
+    PACKER_BOOTSTRAP_API_COUNT
+] = {
+    "VirtualProtect",
+    "LoadLibraryA",
+    "GetProcAddress",
+    "FlushInstructionCache",
+    "ExitProcess"
+};
+
 // 对齐
 static int align_up_u32(
     uint64_t value,
@@ -592,7 +603,7 @@ int packer_build_payload(
 
         cursor += item->compressed.size;
     }
-    
+
     memcpy(buffer + meta_offset,&header,sizeof(header));
 
     output->data = buffer;

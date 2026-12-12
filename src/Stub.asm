@@ -9,6 +9,7 @@ PH_ORIGINAL_ENTRY     equ 16
 PH_SECTION_COUNT      equ 20
 PH_RECORDS_OFFSET     equ 24
 PH_PAYLOAD_SIZE       equ 28
+PH_ORIGINAL_IMAGE_SIZE      equ 40
 
 PACK_MAGIC            equ 0x31504C49
 PACK_VERSION          equ 1
@@ -53,6 +54,17 @@ _start:
     
 
 .metadata_ready:
+    ; 基本检查
+    mov eax, [esi + PH_ORIGINAL_IMAGE_SIZE]
+    test eax,eax
+    jz .invalid_header
+
+    cmp eax, [esi + PH_STUB_RVA]
+    ja .invalid_header
+
+    add eax, edx
+    jc .invalid_header
+
     ; payload至少包含Stub和一个完整包头
     mov eax, [esi + PH_PAYLOAD_SIZE]
     cmp eax, stub_end - _start + PACK_HEADER_SIZE
@@ -98,7 +110,7 @@ _start:
 .record_loop:
     ; ecx = 剩余记录数量
     test ecx, ecx
-    jz .records_ready
+    jz .records_checked
 
     ; 压缩流不能落入Stub、包头或记录数组内部
     mov eax, [edi + SR_SOURCE_OFFSET]
@@ -114,21 +126,159 @@ _start:
     sub eax, [edi + SR_SOURCE_OFFSET]
 
     ; 当前格式中的有效记录必须包含压缩数据流
-    cmp dword [edi + SR_COMPRESSED_SIZE], eax
-    ja .invalid_header
+    cmp dword [edi + SR_COMPRESSED_SIZE], 0
+    je .invalid_header
 
     ; 压缩长度不能超过剩余空间
     cmp dword [edi + SR_COMPRESSED_SIZE], eax
     ja .invalid_header
 
-    ; houxu 
+    ; 有效记录必须恢复至少一个字节
+    cmp dword [edi + SR_ORIGINAL_SIZE], 0
+    je .invalid_header
+
+    ; 目标RVA不能超过范围
+    mov eax, [edi + SR_DESTINATION_RVA]
+    cmp eax, [esi + PH_ORIGINAL_IMAGE_SIZE]
+    ja .invalid_header
+
+    ; eax = 从目标RVA到原始模块末尾的长度
+    mov eax, [esi + PH_ORIGINAL_IMAGE_SIZE]
+    sub eax, [edi + SR_DESTINATION_RVA]
+
+    ; 原始长度不能超过剩余空间
+    cmp dword [edi + SR_ORIGINAL_SIZE], eax
+    ja .invalid_header
 
     add edi, SECTION_RECORD_SIZE
     dec ecx
     jmp .record_loop
 
+.records_checked:
+    ud2
+
 .invalid_header:
     ud2
+
+rle_decode:
+    push ebp
+    mov ebp, esp
+    sub esp, 12
+
+    ; 局部变量：
+    ; [ebp-4]  high：已左移四位的高半字节
+    ; [ebp-8]  has_high：是否正在等待低半字节
+    ; [ebp-12] value：当前游程的半字节值
+
+    push ebx
+    push esi
+    push edi
+
+    mov esi, [ebp + 8]       ; 输入地址
+    mov ecx, [ebp + 12]      ; 剩余输入字节数
+    mov edi, [ebp + 16]      ; 输出地址
+    mov edx, [ebp + 20]      ; 剩余输出字节数
+
+    xor eax, eax
+    mov [ebp - 4], eax
+    mov [ebp - 8], eax
+    mov [ebp - 12], eax
+
+    ; 空输入也通过统一的完成条件判断
+    test ecx, ecx
+    jz .finish
+
+    ; 非空输入必须有有效的输入地址
+    test esi, esi
+    jz .fail
+
+    ; 检查输入地址范围是否回绕
+    mov eax, esi
+    add eax, ecx
+    jc .fail
+
+    ; 非空压缩流不可能有效恢复成零字节
+    test edx, edx
+    jz .fail
+
+    test edi, edi
+    jz .fail
+
+    ; 检查输出地址范围是否回绕
+    mov eax, edi
+    add eax, edx
+    jc .fail
+
+.next_code:
+    test ecx, ecx
+    jz .finish
+
+    movzx eax, byte [esi]
+    inc esi
+    dec ecx
+
+    ; ebx = 游程长度，范围 1～16
+    mov ebx, eax
+    shr ebx, 4
+    inc ebx
+
+    ; value = 当前半字节值
+    and eax, 0x0F
+    mov [ebp - 12], eax
+
+.emit:
+    cmp dword [ebp - 8], 0
+    jne .emit_low
+
+    ; 当前半字节作为高四位，暂存
+    mov eax, [ebp - 12]
+    shl eax, 4
+    mov [ebp - 4], eax
+    mov dword [ebp - 8], 1
+    jmp .next_nibble
+
+.emit_low:
+    ; 拼成完整字节之前，检查输出空间
+    test edx, edx
+    jz .fail
+
+    mov eax, [ebp - 4]
+    or eax, [ebp - 12]
+
+    mov [edi], al
+    inc edi
+    dec edx
+
+    mov dword [ebp - 8], 0
+
+.next_nibble:
+    dec ebx
+    jnz .emit
+    jmp .next_code
+
+.finish:
+    ; 输入处理完后，不允许残留半个字节
+    cmp dword [ebp - 8], 0
+    jne .fail
+
+    ; 输出必须恰好达到 original_size
+    test edx, edx
+    jnz .fail
+
+    mov eax, 1
+    jmp .return
+
+.fail:
+    xor eax, eax
+
+.return:
+    pop edi
+    pop esi
+    pop ebx
+
+    mov esp, ebp
+    pop ebp
+    ret
 
 align 4, db 0
 stub_end:

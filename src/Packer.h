@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #define PACKER_MAX_SECTIONS 96u
+#define PACKER_BOOTSTRAP_API_COUNT 5u
 
 typedef struct {
     uint32_t raw_offset;
@@ -24,6 +25,17 @@ typedef struct {
     Packer_Compressed_Section items[PACKER_MAX_SECTIONS];
     size_t count;
 } Packer_Compressed_Set;
+
+typedef struct {
+    uint32_t descriptors_offset;
+    uint32_t lookup_offset;
+    uint32_t iat_offset;
+    uint32_t dll_name_offset;
+
+    uint32_t hint_name_offsets[PACKER_BOOTSTRAP_API_COUNT];
+
+    uint32_t end_offset;
+} Packer_Import_Layout;
 
 int packer_check_header_space(
     const PE_File *file,
@@ -67,6 +79,11 @@ int packer_build_payload(
     const PE_File *stub,
     const Packer_Compressed_Set *sections,
     PE_File *output
+);
+
+int packer_plan_bootstrap_imports(
+    size_t start_offset,
+    Packer_Import_Layout *layout
 );
 
 #endif
