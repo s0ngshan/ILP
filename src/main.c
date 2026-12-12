@@ -28,13 +28,25 @@ int main(int argc, char *argv[]) {
     PE_File stub = {0};
     Packer_Compressed_Set compressed = {0};
     PE_File payload = {0};
+    Packer_Import_Layout imports = {0};
 
     /* 解析原文件 */
     int result = pe_parse32(&file, &info);
-
+    
     if (result != EXIT_SUCCESS) {
         goto cleanup;
     }
+
+    result = packer_check_target_features(&info);
+    if (result != EXIT_SUCCESS) {
+        goto cleanup;
+    }
+
+    result = packer_check_section_layout(&file, &info);
+    if (result != EXIT_SUCCESS) {
+        goto cleanup;
+    }
+
 
     /* 读取 NASM 生成的机器码模板 */
     result = pe_read_file(".\\src\\stub.bin", &stub);
@@ -74,7 +86,7 @@ int main(int argc, char *argv[]) {
 
     printf("Prepared %zu compressed sections\n", compressed.count);
 
-    result = packer_build_payload(&info, &stub, &compressed, &payload);
+    result = packer_build_payload(&info,&stub,&compressed,&payload,&imports);
 
     if (result != EXIT_SUCCESS) {
         goto cleanup;
@@ -111,6 +123,12 @@ int main(int argc, char *argv[]) {
 
     header.stub_rva = layout.rva;
 
+    result = packer_write_bootstrap_imports(&payload,&imports,layout.rva,&header);
+
+    if (result != EXIT_SUCCESS) {
+        goto cleanup;
+    }
+
     memcpy(payload.data + meta_offset,&header,sizeof(header));
 
     result = packer_add_section(&file,&info,payload.data,payload.size,&output);
@@ -118,6 +136,77 @@ int main(int argc, char *argv[]) {
     if (result != EXIT_SUCCESS) {
         goto cleanup;
     }
+
+    /* 新增节头位于原节表末尾 */
+    size_t stub_section_offset =
+        info.section_table_offset
+        + (size_t)info.file_header.NumberOfSections
+        * sizeof(IMAGE_SECTION_HEADER);
+
+    IMAGE_SECTION_HEADER stub_section;
+    memcpy(
+        &stub_section,
+        output.data + stub_section_offset,
+        sizeof(stub_section)
+    );
+
+    /*
+    * 当前 .ILP 同时保存代码、数据和启动 IAT。
+    * 第一轮集成使用可读、可写、可执行属性。
+    */
+    stub_section.Characteristics =
+        IMAGE_SCN_CNT_CODE |
+        IMAGE_SCN_CNT_INITIALIZED_DATA |
+        IMAGE_SCN_MEM_READ |
+        IMAGE_SCN_MEM_WRITE |
+        IMAGE_SCN_MEM_EXECUTE;
+
+    IMAGE_OPTIONAL_HEADER32 optional_header;
+    memcpy(
+        &optional_header,
+        output.data + info.optional_header_offset,
+        sizeof(optional_header)
+    );
+
+    /* 这些目录字段需要实际出现在可选头声明中 */
+    if (optional_header.NumberOfRvaAndSizes <=
+            IMAGE_DIRECTORY_ENTRY_IAT) {
+        fprintf(stderr, "Required data directory slots are missing\n");
+        result = EXIT_FAILURE;
+        goto cleanup;
+    }
+
+    /* 新入口从 .ILP 开头的 NASM Stub 开始 */
+    optional_header.AddressOfEntryPoint = layout.rva;
+
+    /* 加载器先解析 Stub 使用的启动导入表 */
+    optional_header.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]
+        .VirtualAddress = layout.rva + imports.descriptors_offset;
+
+    optional_header.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]
+        .Size = (DWORD)(2u * sizeof(IMAGE_IMPORT_DESCRIPTOR));
+
+    optional_header.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT]
+        .VirtualAddress = layout.rva + imports.iat_offset;
+
+    optional_header.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT]
+        .Size = (DWORD)(
+            (PACKER_BOOTSTRAP_API_COUNT + 1u) * sizeof(uint32_t)
+        );
+
+    optional_header.CheckSum = 0;
+
+    memcpy(
+        output.data + stub_section_offset,
+        &stub_section,
+        sizeof(stub_section)
+    );
+
+    memcpy(
+        output.data + info.optional_header_offset,
+        &optional_header,
+        sizeof(optional_header)
+    );
 
     result = pe_parse32(&output, &output_info);
 
@@ -157,8 +246,8 @@ int main(int argc, char *argv[]) {
     if (memcmp(section.Name, ".ILP\0\0\0\0", 8) != 0 ||
         section.VirtualAddress != layout.rva ||
         section.Misc.VirtualSize != (DWORD)payload.size ||
-        output_info.optional_header.AddressOfEntryPoint !=
-            info.optional_header.AddressOfEntryPoint) {
+        (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 ||
+        output_info.optional_header.AddressOfEntryPoint != layout.rva) {
         fprintf(stderr, "Invalid payload section or entry point\n");
         result = EXIT_FAILURE;
         goto cleanup;

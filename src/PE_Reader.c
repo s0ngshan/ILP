@@ -266,3 +266,71 @@ int pe_write_file(const char *path,const PE_File *file){
 
     return EXIT_SUCCESS;
 }
+
+int pe_rva_to_file(
+    const PE_File *file,
+    const PE32_Info *info,
+    uint32_t rva,
+    size_t required_size,
+    PE_Rva_View *view
+){
+    if (file == NULL || info == NULL || view == NULL ||
+        file->data == NULL || required_size == 0) {
+        fprintf(stderr, "Invalid RVA mapping arguments\n");
+        return EXIT_FAILURE;
+    }
+
+    size_t count = info->file_header.NumberOfSections;
+    size_t table = info->section_table_offset;
+
+    if (table > file->size ||
+        count > (file->size - table) / sizeof(IMAGE_SECTION_HEADER)) {
+        fprintf(stderr, "Invalid section table range\n");
+        return EXIT_FAILURE;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        IMAGE_SECTION_HEADER section;
+
+        size_t position = table + i * sizeof(section);
+        memcpy(&section, file->data + position, sizeof(section));
+
+        if (rva < section.VirtualAddress) {
+            continue;
+        }
+
+        uint32_t delta = rva - section.VirtualAddress;
+
+        /* 只映射实际存在于文件中的字节 */
+        if (delta >= section.SizeOfRawData) {
+            continue;
+        }
+
+        size_t raw_offset = section.PointerToRawData;
+        size_t raw_size = section.SizeOfRawData;
+
+        if (raw_offset > file->size ||
+            raw_size > file->size - raw_offset) {
+            fprintf(stderr, "Section raw data outside file\n");
+            return EXIT_FAILURE;
+        }
+
+        size_t available = raw_size - (size_t)delta;
+
+        if (required_size > available) {
+            fprintf(stderr, "RVA range crosses section raw data boundary\n");
+            return EXIT_FAILURE;
+        }
+
+        PE_Rva_View result = {0};
+        result.file_offset = raw_offset + (size_t)delta;
+        result.available = available;
+        result.section_index = i;
+
+        *view = result;
+        return EXIT_SUCCESS;
+    }
+
+    fprintf(stderr, "RVA does not reference section raw data\n");
+    return EXIT_FAILURE;
+}

@@ -78,12 +78,27 @@ int packer_build_payload(
     const PE32_Info *info,
     const PE_File *stub,
     const Packer_Compressed_Set *sections,
-    PE_File *output
+    PE_File *output,
+    Packer_Import_Layout *imports
 );
 
 int packer_plan_bootstrap_imports(
     size_t start_offset,
     Packer_Import_Layout *layout
+);
+
+int packer_write_bootstrap_imports(
+    PE_File *payload,
+    const Packer_Import_Layout *imports,
+    uint32_t section_rva,
+    ILP_Pack_Header *header
+);
+
+int packer_check_target_features(const PE32_Info *info);
+
+int packer_check_section_layout(
+    const PE_File *file,
+    const PE32_Info *info
 );
 
 #endif

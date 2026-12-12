@@ -37,6 +37,16 @@ static int align_up_u32(
     return 1;
 }
 
+// 检查范围是否在总大小内
+static int range_fits(
+    size_t offset,
+    size_t length,
+    size_t total_size
+){
+    return offset <= total_size &&
+           length <= total_size - offset;
+}
+
 // 检查是否有空间添加新的节头
 int packer_check_header_space(
     const PE_File *file,
@@ -504,11 +514,12 @@ int packer_build_payload(
     const PE32_Info *info,
     const PE_File *stub,
     const Packer_Compressed_Set *sections,
-    PE_File *output
+    PE_File *output,
+    Packer_Import_Layout *imports
 ){
     if (info == NULL || stub == NULL || sections == NULL ||
-        output == NULL || stub == output){
-        fprintf(stderr,"Invalid arguments\n");
+        output == NULL || imports == NULL || stub == output) {
+        fprintf(stderr, "Invalid arguments\n");
         return EXIT_FAILURE;
     }
 
@@ -558,7 +569,16 @@ int packer_build_payload(
         return EXIT_FAILURE;
     }
 
-    size_t payload_size = (size_t)total_size;
+    Packer_Import_Layout planned_imports = {0};
+
+    if (packer_plan_bootstrap_imports(
+            (size_t)total_size,
+            &planned_imports
+        ) != EXIT_SUCCESS) {
+        return EXIT_FAILURE;
+    }
+
+    size_t payload_size = (size_t)planned_imports.end_offset;
 
     unsigned char *buffer = calloc(1,payload_size);
 
@@ -604,10 +624,400 @@ int packer_build_payload(
         cursor += item->compressed.size;
     }
 
+    memcpy(
+        buffer + planned_imports.dll_name_offset,
+        "KERNEL32.dll",
+        sizeof("KERNEL32.dll")
+    );
+
+    for (size_t i = 0; i < PACKER_BOOTSTRAP_API_COUNT; ++i) {
+        size_t name_offset =
+            (size_t)planned_imports.hint_name_offsets[i]
+            + sizeof(uint16_t);
+
+        memcpy(
+            buffer + name_offset,
+            bootstrap_api_names[i],
+            strlen(bootstrap_api_names[i]) + 1u
+        );
+    }
+
     memcpy(buffer + meta_offset,&header,sizeof(header));
 
     output->data = buffer;
     output->size = payload_size;
+    *imports = planned_imports;
 
     return EXIT_SUCCESS;
+}
+
+int packer_plan_bootstrap_imports(
+    size_t start_offset,
+    Packer_Import_Layout *layout
+){
+    if (layout == NULL) {
+        fprintf(stderr, "Invalid import layout argument\n");
+        return EXIT_FAILURE;
+    }
+
+    Packer_Import_Layout planned = {0};
+
+    /* 一个 DLL 描述符，加一个全零终止描述符 */
+    if (!align_up_u32(
+            (uint64_t)start_offset,
+            4u,
+            &planned.descriptors_offset)) {
+        goto size_error;
+    }
+
+    uint64_t cursor =
+        (uint64_t)planned.descriptors_offset
+        + 2u * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+
+    /* ILT：五个函数条目，加一个零终止项 */
+    if (!align_up_u32(cursor, 4u, &planned.lookup_offset)) {
+        goto size_error;
+    }
+
+    cursor = (uint64_t)planned.lookup_offset
+           + (PACKER_BOOTSTRAP_API_COUNT + 1u)
+             * sizeof(uint32_t);
+
+    /* IAT：同样是六个 PE32 条目 */
+    if (!align_up_u32(cursor, 4u, &planned.iat_offset)) {
+        goto size_error;
+    }
+
+    cursor = (uint64_t)planned.iat_offset
+           + (PACKER_BOOTSTRAP_API_COUNT + 1u)
+             * sizeof(uint32_t);
+
+    /* DLL 名称无需额外对齐，但保存偏移前要检查范围 */
+    if (cursor > UINT32_MAX) {
+        goto size_error;
+    }
+
+    planned.dll_name_offset = (uint32_t)cursor;
+
+    /* sizeof 包含字符串末尾的 '\0' */
+    cursor += sizeof("KERNEL32.dll");
+
+    /* 每个 Hint/Name 项按两字节对齐 */
+    for (size_t i = 0; i < PACKER_BOOTSTRAP_API_COUNT; ++i) {
+        if (!align_up_u32(
+                cursor,
+                2u,
+                &planned.hint_name_offsets[i])) {
+            goto size_error;
+        }
+
+        cursor = (uint64_t)planned.hint_name_offsets[i]
+               + sizeof(uint16_t)
+               + strlen(bootstrap_api_names[i])
+               + 1u;
+    }
+
+    if (cursor > UINT32_MAX || cursor > SIZE_MAX) {
+        goto size_error;
+    }
+
+    planned.end_offset = (uint32_t)cursor;
+
+    *layout = planned;
+    return EXIT_SUCCESS;
+
+size_error:
+    fprintf(stderr, "Bootstrap import layout exceeds size limits\n");
+    return EXIT_FAILURE;
+}
+
+int packer_write_bootstrap_imports(
+    PE_File *payload,
+    const Packer_Import_Layout *imports,
+    uint32_t section_rva,
+    ILP_Pack_Header *header
+){
+    if (payload == NULL || imports == NULL || header == NULL) {
+        fprintf(stderr, "Invalid bootstrap import arguments\n");
+        return EXIT_FAILURE;
+    }
+
+    if (payload->data == NULL ||
+        payload->size == 0 ||
+        payload->size > UINT32_MAX ||
+        imports->end_offset != payload->size) {
+        fprintf(stderr, "Invalid bootstrap import payload\n");
+        return EXIT_FAILURE;
+    }
+
+    uint64_t end_rva = (uint64_t)section_rva + (uint64_t)payload->size;
+
+    if (end_rva > UINT32_MAX) {
+        fprintf(stderr, "Bootstrap import RVA range exceeds PE32 limits\n");
+        return EXIT_FAILURE;
+    }
+
+    size_t descriptor_bytes =2u * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+
+    size_t thunk_bytes =(PACKER_BOOTSTRAP_API_COUNT + 1u) * sizeof(uint32_t);
+
+    if (!range_fits(imports->descriptors_offset,descriptor_bytes,payload->size) ||
+        !range_fits(imports->lookup_offset,thunk_bytes,payload->size) ||
+        !range_fits(imports->iat_offset,thunk_bytes,payload->size) ||
+        !range_fits(imports->dll_name_offset,sizeof("KERNEL32.dll"),payload->size)) {
+        fprintf(stderr, "Invalid bootstrap import table range\n");
+        return EXIT_FAILURE;
+    }
+
+    uint32_t thunks[PACKER_BOOTSTRAP_API_COUNT + 1u] = {0};
+
+    for (size_t i = 0; i < PACKER_BOOTSTRAP_API_COUNT; ++i) {
+        size_t item_size =sizeof(uint16_t) + strlen(bootstrap_api_names[i]) + 1u;
+
+        if (!range_fits(imports->hint_name_offsets[i],item_size,payload->size)) {
+            fprintf(stderr, "Invalid import name range\n");
+            return EXIT_FAILURE;
+        }
+
+        uint64_t name_rva = (uint64_t)section_rva + imports->hint_name_offsets[i];
+
+        if (name_rva >= (uint64_t)IMAGE_ORDINAL_FLAG32) {
+            fprintf(stderr, "Import name RVA exceeds supported range\n");
+            return EXIT_FAILURE;
+        }
+
+        thunks[i] = (uint32_t)name_rva;
+    }
+
+    IMAGE_IMPORT_DESCRIPTOR descriptors[2] = {0};
+
+    descriptors[0].OriginalFirstThunk = section_rva + imports->lookup_offset;
+
+    descriptors[0].Name = section_rva + imports->dll_name_offset;
+
+    descriptors[0].FirstThunk = section_rva + imports->iat_offset;
+
+    memcpy(payload->data + imports->descriptors_offset,descriptors,sizeof(descriptors));
+
+    memcpy(payload->data + imports->lookup_offset,thunks,sizeof(thunks));
+
+    memcpy(payload->data + imports->iat_offset,thunks,sizeof(thunks));
+
+    uint32_t iat_rva = section_rva + imports->iat_offset;
+
+    header->virtual_protect_iat  = iat_rva;
+    header->load_library_iat     = iat_rva + 4u;
+    header->get_proc_address_iat = iat_rva + 8u;
+    header->flush_cache_iat      = iat_rva + 12u;
+    header->exit_process_iat     = iat_rva + 16u;
+
+    return EXIT_SUCCESS;
+}
+
+int packer_check_target_features(const PE32_Info *info)
+{
+    if (info == NULL) {
+        fprintf(stderr, "Invalid target information\n");
+        return EXIT_FAILURE;
+    }
+
+    /* 本函数的前提：info 来自成功的 pe_parse32() */
+    WORD characteristics = info->file_header.Characteristics;
+
+    if ((characteristics & IMAGE_FILE_EXECUTABLE_IMAGE) == 0 ||
+        (characteristics & IMAGE_FILE_DLL) != 0 ||
+        (characteristics & IMAGE_FILE_SYSTEM) != 0) {
+        fprintf(stderr, "Only ordinary executable images are supported\n");
+        return EXIT_FAILURE;
+    }
+
+    /* 第一版使用固定基址目标 */
+    if ((info->optional_header.DllCharacteristics &
+         IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0) {
+        fprintf(stderr, "ASLR-enabled targets are not supported yet\n");
+        return EXIT_FAILURE;
+    }
+
+    DWORD directory_count =
+        info->optional_header.NumberOfRvaAndSizes;
+
+    if (directory_count > IMAGE_NUMBEROF_DIRECTORY_ENTRIES) {
+        fprintf(stderr, "Unsupported data directory count\n");
+        return EXIT_FAILURE;
+    }
+
+    static const struct {
+        unsigned int index;
+        const char *name;
+    } unsupported[] = {
+        { IMAGE_DIRECTORY_ENTRY_BASERELOC,    "base relocations" },
+        { IMAGE_DIRECTORY_ENTRY_TLS,          "TLS" },
+        { IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, ".NET" },
+        { IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,  "load configuration" },
+        { IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, "delay imports" },
+        { IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT, "bound imports" }
+    };
+
+    for (size_t i = 0;
+         i < sizeof(unsupported) / sizeof(unsupported[0]);
+         ++i) {
+        unsigned int index = unsupported[i].index;
+
+        if (index >= directory_count) {
+            continue;
+        }
+
+        IMAGE_DATA_DIRECTORY directory =
+            info->optional_header.DataDirectory[index];
+
+        if (directory.VirtualAddress != 0 || directory.Size != 0) {
+            fprintf(
+                stderr,
+                "Unsupported target feature: %s\n",
+                unsupported[i].name
+            );
+            return EXIT_FAILURE;
+        }
+    }
+
+    return EXIT_SUCCESS;
+}
+
+int packer_check_section_layout(
+    const PE_File *file,
+    const PE32_Info *info
+){
+    if (file == NULL || info == NULL || file->data == NULL) {
+        fprintf(stderr, "Invalid section layout arguments\n");
+        return EXIT_FAILURE;
+    }
+
+    size_t count = info->file_header.NumberOfSections;
+
+    /* 最多 95 个原节，为新节保留一个位置 */
+    if (count == 0 || count >= PACKER_MAX_SECTIONS) {
+        goto invalid_layout;
+    }
+
+    uint32_t fa = info->optional_header.FileAlignment;
+    uint32_t sa = info->optional_header.SectionAlignment;
+    uint32_t headers = info->optional_header.SizeOfHeaders;
+    uint32_t image_size = info->optional_header.SizeOfImage;
+    uint32_t entry = info->optional_header.AddressOfEntryPoint;
+
+    if (fa < 0x200 || fa > 0x10000 ||
+        (fa & (fa - 1u)) != 0 ||
+        sa < 0x1000 || sa < fa ||
+        (sa & (sa - 1u)) != 0) {
+        goto invalid_layout;
+    }
+
+    if (headers == 0 || headers > file->size ||
+        headers > image_size ||
+        headers % fa != 0 || image_size % sa != 0) {
+        goto invalid_layout;
+    }
+
+    /* 整个节表必须位于 SizeOfHeaders 范围内 */
+    if (!range_fits(
+            info->section_table_offset,
+            count * sizeof(IMAGE_SECTION_HEADER),
+            headers)) {
+        goto invalid_layout;
+    }
+
+    uint32_t first_section_rva = 0;
+
+    if (!align_up_u32(headers, sa, &first_section_rva)) {
+        goto invalid_layout;
+    }
+
+    IMAGE_SECTION_HEADER sections[PACKER_MAX_SECTIONS] = {0};
+    int entry_found = 0;
+
+    for (size_t i = 0; i < count; ++i) {
+        IMAGE_SECTION_HEADER *section = &sections[i];
+
+        size_t offset = info->section_table_offset
+                      + i * sizeof(*section);
+
+        memcpy(section, file->data + offset, sizeof(*section));
+
+        uint64_t span = section->Misc.VirtualSize;
+        if (span < section->SizeOfRawData) {
+            span = section->SizeOfRawData;
+        }
+
+        uint64_t begin = section->VirtualAddress;
+        uint64_t end = begin + span;
+
+        if (span != 0 &&
+            (begin < first_section_rva ||
+             section->VirtualAddress % sa != 0 ||
+             end > image_size)) {
+            goto invalid_layout;
+        }
+
+        uint64_t raw_begin = section->PointerToRawData;
+        uint64_t raw_end = raw_begin + section->SizeOfRawData;
+
+        if (section->SizeOfRawData != 0 &&
+            (raw_begin < headers ||
+             section->PointerToRawData % fa != 0 ||
+             section->SizeOfRawData % fa != 0 ||
+             !range_fits(
+                 section->PointerToRawData,
+                 section->SizeOfRawData,
+                 file->size))) {
+            goto invalid_layout;
+        }
+
+        /* 与已经读取的节比较 */
+        for (size_t j = 0; j < i; ++j) {
+            const IMAGE_SECTION_HEADER *previous = &sections[j];
+
+            uint64_t previous_span = previous->Misc.VirtualSize;
+            if (previous_span < previous->SizeOfRawData) {
+                previous_span = previous->SizeOfRawData;
+            }
+
+            uint64_t previous_begin = previous->VirtualAddress;
+            uint64_t previous_end = previous_begin + previous_span;
+
+            if (span != 0 && previous_span != 0 &&
+                begin < previous_end && previous_begin < end) {
+                goto invalid_layout;
+            }
+
+            uint64_t previous_raw_begin = previous->PointerToRawData;
+            uint64_t previous_raw_end =
+                previous_raw_begin + previous->SizeOfRawData;
+
+            if (section->SizeOfRawData != 0 &&
+                previous->SizeOfRawData != 0 &&
+                raw_begin < previous_raw_end &&
+                previous_raw_begin < raw_end) {
+                goto invalid_layout;
+            }
+        }
+
+        /* 第一版要求入口位于有原始数据的可执行节内 */
+        uint64_t entry_end = begin + section->SizeOfRawData;
+
+        if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 &&
+            section->SizeOfRawData != 0 &&
+            entry >= begin && entry < entry_end) {
+            entry_found = 1;
+        }
+    }
+
+    if (!entry_found) {
+        goto invalid_layout;
+    }
+
+    return EXIT_SUCCESS;
+
+invalid_layout:
+    fprintf(stderr, "Unsupported or overlapping section layout\n");
+    return EXIT_FAILURE;
 }
